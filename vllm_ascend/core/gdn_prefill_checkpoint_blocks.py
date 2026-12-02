@@ -39,6 +39,7 @@ class GDNPrefillCheckpointTarget:
 
 @dataclass
 class GDNPrefillCheckpointStep:
+    candidate: GDNPrefillCheckpointPlan | None = None
     plans: dict[str, GDNPrefillCheckpointPlan] = field(default_factory=dict)
     targets: list[GDNPrefillCheckpointTarget] = field(default_factory=list)
 
