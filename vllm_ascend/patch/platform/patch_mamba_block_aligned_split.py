@@ -171,8 +171,20 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
     token = gdn_checkpoint_step.set(step)
     cow_records: list[tuple[int, int, int]] = []
     cow_token = _cow_group_records.set(cow_records)
+    # Give a CoW admission one pure decode step before admitting more prefills.
+    # At most one step is deferred, even if the waiting queue stays full.
+    defer_admission = (
+        getattr(self, "_ascend_follow_cow_admission", False)
+        and len(self.running) >= 16
+        and bool(self.waiting)
+        and all(request.num_computed_tokens >= request.num_prompt_tokens for request in self.running)
+    )
+    previous_limit = self.max_num_active_reqs
     try:
+        if defer_admission:
+            self.max_num_active_reqs = min(previous_limit, len(self.running))
         output = _original_schedule(self, *args, **kwargs)
+        self._ascend_follow_cow_admission = bool(output.scheduled_new_reqs and output.kv_cache_block_copies) and not defer_admission
         if cow_records and [(src, dst) for _, src, dst in cow_records] == list(output.kv_cache_block_copies or ()):
             output.ascend_kv_cache_copy_groups = tuple(group for group, _, _ in cow_records)
         targets = tuple(t for t in step.targets if t.request_id in output.num_scheduled_tokens)
@@ -197,6 +209,7 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
                 pages.finish(reservation_id)
         raise
     finally:
+        self.max_num_active_reqs = previous_limit
         _cow_group_records.reset(cow_token)
         gdn_checkpoint_step.reset(token)
 
