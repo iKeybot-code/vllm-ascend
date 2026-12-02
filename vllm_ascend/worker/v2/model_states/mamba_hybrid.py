@@ -40,8 +40,8 @@ from vllm.v1.worker.mamba_utils import (
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder
-from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.core.gdn_prefill_checkpoint_blocks import worker_checkpoint_targets
+from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 from vllm_ascend.worker.v2.kv_connector import needs_mamba_state_copy_after_load
@@ -58,7 +58,9 @@ _COPY_BLOCK_SIZE = 1024
 _PREPROCESS_BLOCK_SIZE = 256
 
 
-def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
+def _partition_gdn_groups(
+    attn_groups: list[list[AttentionGroup]], checkpoint_groups: frozenset[int] = frozenset()
+):
     """Keep one full build per compatible GDN spec and preserve cache-group indices."""
     leaders: dict[tuple[KVCacheSpec, type[AscendGDNAttentionMetadataBuilder]], tuple[str, GDNGraphStateUpdater]] = {}
     followers = []
@@ -70,7 +72,13 @@ def _partition_gdn_groups(attn_groups: list[list[AttentionGroup]]):
             # These hooks run inside the common build and need the complete layer map.
             if callable(getattr(builder, "prepare_step_metadata", None)):
                 return attn_groups, []
-            if isinstance(builder, AscendGDNAttentionMetadataBuilder) and builder.supports_update_block_table:
+            # Checkpoint destinations are physical pages unique to each group.
+            # Neither share those builders nor use them as follower templates.
+            if (
+                group_id not in checkpoint_groups
+                and isinstance(builder, AscendGDNAttentionMetadataBuilder)
+                and builder.supports_update_block_table
+            ):
                 key = (group.kv_cache_spec, type(builder))
                 if key in leaders:
                     followers.append((group_id, group, builder, leaders[key]))
@@ -568,8 +576,8 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             request_rows = {request_id: row for row, request_id in enumerate(input_batch.req_ids)}
             for target in targets:
                 checkpoint_targets_by_group.setdefault(target.group_id, {})[request_rows[target.request_id]] = target
-        elif pcp_context is None and len(attn_groups) > 1:
-            build_groups, followers = _partition_gdn_groups(attn_groups)
+        if pcp_context is None and len(attn_groups) > 1:
+            build_groups, followers = _partition_gdn_groups(attn_groups, frozenset(checkpoint_targets_by_group))
         metadata = build_attn_metadata(
             attn_groups=build_groups,
             gdn_checkpoint_targets_by_group=checkpoint_targets_by_group or None,

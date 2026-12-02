@@ -1557,6 +1557,12 @@ def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
     assert built == [[owner], [other_spec], [host]]
     assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(1, follower, "owner")]
 
+    other_follower = group("other_follower", AscendGDNAttentionMetadataBuilder, spec)
+    mixed_groups = [*groups, [other_follower]]
+    built, followers = mamba_hybrid_module._partition_gdn_groups(mixed_groups, frozenset({0}))
+    assert built == [[owner], [other_spec, follower], [host], []]
+    assert [(gid, g, parent[0]) for gid, g, _, parent in followers] == [(3, other_follower, "follower")]
+
     # A late hook consumes every layer before the common metadata build returns.
     host.get_metadata_builder(0).prepare_step_metadata = lambda *args: None
     assert mamba_hybrid_module._partition_gdn_groups(groups) == (groups, [])
