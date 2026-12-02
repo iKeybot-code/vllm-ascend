@@ -37,7 +37,6 @@ import functools
 import inspect
 import logging
 import os
-from contextvars import ContextVar
 
 from vllm.v1.core.sched import scheduler as upstream_scheduler
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -78,7 +77,6 @@ _original_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
 _original_schedule = Scheduler.schedule
 _original_update = Scheduler.update_from_output
 _original_checkpoint_valid = getattr(upstream_scheduler, "is_mamba_prefill_checkpoint_valid", None)
-_candidate: ContextVar[GDNPrefillCheckpointPlan | None] = ContextVar("ascend_gdn_checkpoint_candidate", default=None)
 logger = logging.getLogger(__name__)
 
 
@@ -134,7 +132,8 @@ def _plan_gdn_checkpoint(
 def _checkpoint_valid(
     query_start, query_end, checkpoint_position, hash_block_size, mamba_block_size, checkpoint_alignment
 ):
-    plan = _candidate.get()
+    step = gdn_checkpoint_step.get()
+    plan = step.candidate if step is not None else None
     if plan is not None and (plan.query_start, plan.query_end, plan.position) == (
         query_start, query_end, checkpoint_position
     ):
@@ -318,16 +317,18 @@ def _mamba_block_aligned_split(
             plan = _plan_gdn_checkpoint(
                 self, request, num_new_local_computed_tokens, num_new_local_computed_tokens + num_new_tokens
             )
-        token = _candidate.set(plan) if plan is not None else None
+        step = gdn_checkpoint_step.get()
+        previous = step.candidate if step is not None else None
+        if step is not None:
+            step.candidate = plan
         try:
             result = _original_mamba_block_aligned_split(
                 self, request, num_new_tokens, num_new_local_computed_tokens, num_external_computed_tokens
             )
         finally:
-            if token is not None:
-                _candidate.reset(token)
+            if step is not None:
+                step.candidate = previous
         if plan is not None and result == num_new_tokens:
-            step = gdn_checkpoint_step.get()
             assert step is not None
             step.plans[plan.request_id] = plan
         # A resend must recompute its last input token for logits. When the
