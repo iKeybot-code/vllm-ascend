@@ -6,13 +6,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
-
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import SchedulerOutput
 
 from vllm_ascend.core.gdn_prefill_checkpoint_blocks import (
-    GDNPrefillCheckpointGroup,
     GDNPrefillCheckpointBlocks,
+    GDNPrefillCheckpointGroup,
     GDNPrefillCheckpointPlan,
 )
 from vllm_ascend.core.scheduler_output import attach_checkpoint_targets, checkpoint_targets
@@ -47,7 +46,7 @@ def test_prefill_checkpoint_is_serialized_and_published_only_after_completion():
     attach_checkpoint_targets(output, targets)
     assert checkpoint_targets(pickle.loads(pickle.dumps(output))) == targets
 
-    pages.finish(request.request_id, request)
+    pages.finish(targets[0].reservation_id, request)
     cached = pool.get_cached_block(key, list(group_sizes))
     assert cached is not None
     assert [block.block_id for block in cached] == [target.block_id for target in targets]
@@ -68,7 +67,7 @@ def test_prefill_checkpoint_admission_is_all_or_nothing_and_cancellation_does_no
     assert pool.get_num_free_blocks() == initial_free
 
     targets = pages.reserve(plan("prefill", (1, 2), 1792, 1152, 1800))
-    pages.finish("prefill")
+    pages.finish(targets[0].reservation_id)
     for target in targets:
         block = pool.blocks[target.block_id]
         assert block.ref_cnt == 0
@@ -93,7 +92,7 @@ def test_failed_publication_rolls_back_every_group(monkeypatch):
 
     monkeypatch.setattr(pool, "cache_partial_block", fail_second)
     with pytest.raises(RuntimeError, match="test publication failure"):
-        pages.finish("req", request)
+        pages.finish(targets[0].reservation_id, request)
     for target in targets:
         assert pool.get_cached_block(key, [target.group_id]) is None
         assert pool.blocks[target.block_id].ref_cnt == 0
@@ -133,4 +132,22 @@ def test_group_addresses_preserve_native_rows_and_do_not_gather_from_the_block_t
     assert dedicated.checkpoint_offsets.tolist() == [640, 0]
     with pytest.raises(RuntimeError, match="no reserved block"):
         gdn_attn_builder._bind_prefill_checkpoint_blocks(common, [0], None, {0: replace(target, block_id=0)})
-    pages.finish("req")
+    pages.finish(targets[0].reservation_id)
+
+
+def test_stale_completion_after_preemption_does_not_touch_new_reservation():
+    pool = BlockPool(6, enable_caching=True, hash_block_size=128)
+    pages = GDNPrefillCheckpointBlocks(pool)
+    free = pool.get_num_free_blocks()
+    request = SimpleNamespace(request_id="req", block_hashes=[bytes([i]) * 32 for i in range(15)])
+    key = request.block_hashes[-1]
+    old, = pages.reserve(plan("req", (1,), 1920))
+    pages.cancel_request("req")
+    new, = pages.reserve(plan("req", (1,), 1920))
+    assert old.block_id != new.block_id
+    assert not pages.finish(old.reservation_id, request)
+    assert pool.get_cached_block(key, [1]) is None
+    assert pool.blocks[new.block_id].ref_cnt == 1
+    assert pages.finish(new.reservation_id, request)
+    assert pool.get_cached_block(key, [1])[0].block_id == new.block_id
+    assert pool.get_num_free_blocks() == free
