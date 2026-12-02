@@ -155,12 +155,12 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
     try:
         output = _original_schedule(self, *args, **kwargs)
         targets = tuple(t for t in step.targets if t.request_id in output.num_scheduled_tokens)
-        dropped = {t.request_id for t in step.targets} - {t.request_id for t in targets}
+        dropped = {t.reservation_id for t in step.targets} - {t.reservation_id for t in targets}
         step.targets[:] = targets
         if dropped:
             pages = checkpoint_pages(self.kv_cache_manager)
-            for request_id in dropped:
-                pages.finish(request_id)
+            for reservation_id in dropped:
+                pages.finish(reservation_id)
         if targets:
             attach_checkpoint_targets(output, targets)
             if os.getenv("ASCEND_GDN_CHECKPOINT_TRACE") == "1":
@@ -172,8 +172,8 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
     except BaseException:
         if step.targets:
             pages = checkpoint_pages(self.kv_cache_manager)
-            for request_id in dict.fromkeys(t.request_id for t in step.targets):
-                pages.finish(request_id)
+            for reservation_id in dict.fromkeys(t.reservation_id for t in step.targets):
+                pages.finish(reservation_id)
         raise
     finally:
         gdn_checkpoint_step.reset(token)
@@ -187,13 +187,20 @@ def _update_with_checkpoint_pages(self: Scheduler, scheduler_output, model_runne
     if targets:
         pages = checkpoint_pages(self.kv_cache_manager)
         completed = set(model_runner_output.req_ids)
-        for request_id in dict.fromkeys(t.request_id for t in targets):
+        for reservation_id, request_id in {t.reservation_id: t.request_id for t in targets}.items():
             request = self.requests.get(request_id)
-            if request is None or request.is_finished() or request_id not in completed:
+            # Upstream may defer KVCacheManager.free after preemption. Its
+            # stale-token counter still identifies the preempted step here.
+            if (
+                request is None
+                or request.is_finished()
+                or request_id not in completed
+                or getattr(request, "num_stale_output_tokens", 0) > 0
+            ):
                 request = None
-            pages.finish(request_id, request)
+            published = pages.finish(reservation_id, request)
             if os.getenv("ASCEND_GDN_CHECKPOINT_TRACE") == "1":
-                logger.info("GDN prefill checkpoint completed request=%s published=%s", request_id, request is not None)
+                logger.info("GDN prefill checkpoint completed request=%s published=%s", request_id, published)
     return _original_update(self, scheduler_output, model_runner_output)
 
 

@@ -108,7 +108,7 @@ def _free_with_checkpoint_pages(self, request):
     # An in-flight reservation remains held until its worker output drains.
     pages = getattr(self, "_ascend_gdn_prefill_checkpoint_blocks", None)
     if pages is not None:
-        pages.take_native_retry(request.request_id)
+        pages.cancel_request(request.request_id)
     return _ORIGINAL_FREE(self, request)
 
 

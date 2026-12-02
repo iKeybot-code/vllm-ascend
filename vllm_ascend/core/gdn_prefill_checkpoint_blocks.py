@@ -34,6 +34,7 @@ class GDNPrefillCheckpointTarget:
     block_id: int
     query_start: int
     query_end: int
+    reservation_id: int
 
 
 @dataclass
@@ -42,10 +43,11 @@ class GDNPrefillCheckpointStep:
     targets: list[GDNPrefillCheckpointTarget] = field(default_factory=list)
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Reservation:
     plan: GDNPrefillCheckpointPlan
     blocks: tuple[KVCacheBlock, ...]
+    cancelled: bool = False
 
 
 class GDNPrefillCheckpointBlocks:
@@ -53,7 +55,8 @@ class GDNPrefillCheckpointBlocks:
 
     def __init__(self, pool: BlockPool):
         self.pool = pool
-        self._pending: dict[str, _Reservation] = {}
+        self._pending: dict[int, _Reservation] = {}
+        self._next_reservation_id = 0
         self._native_retries: set[str] = set()
 
     def retry_native(self, request_id: str) -> None:
@@ -66,8 +69,6 @@ class GDNPrefillCheckpointBlocks:
         return True
 
     def reserve(self, plan: GDNPrefillCheckpointPlan) -> tuple[GDNPrefillCheckpointTarget, ...]:
-        if plan.request_id in self._pending:
-            raise ValueError("Checkpoint request already owns a reservation")
         hash_size = self.pool.hash_block_size
         if not plan.query_start < plan.position < plan.query_end or plan.position % hash_size:
             raise ValueError("Checkpoint position must be inside the query and hash aligned")
@@ -80,22 +81,32 @@ class GDNPrefillCheckpointBlocks:
         if plan.num_pages > self.pool.get_num_free_blocks():
             return ()
         blocks = tuple(self.pool.get_new_blocks(plan.num_pages))
-        self._pending[plan.request_id] = _Reservation(plan, blocks)
+        reservation_id = self._next_reservation_id
+        self._next_reservation_id += 1
+        self._pending[reservation_id] = _Reservation(plan, blocks)
         return tuple(
             GDNPrefillCheckpointTarget(
-                plan.request_id, group.group_id, plan.position, block.block_id, plan.query_start, plan.query_end
+                plan.request_id, group.group_id, plan.position, block.block_id, plan.query_start, plan.query_end, reservation_id
             )
             for group, block in zip(plan.groups, blocks, strict=True)
         )
 
-    def finish(self, request_id: str, request: Request | None = None) -> None:
+    def cancel_request(self, request_id: str) -> None:
+        self._native_retries.discard(request_id)
+        for reservation in self._pending.values():
+            if reservation.plan.request_id == request_id:
+                reservation.cancelled = True
+
+    def finish(self, reservation_id: int, request: Request | None = None) -> bool:
         """Publish a completed request's pages, or release unpublished pages."""
-        if request is not None and request_id != request.request_id:
+        reservation = self._pending[reservation_id]
+        if request is not None and reservation.plan.request_id != request.request_id:
             raise ValueError("Checkpoint completion belongs to another request")
-        reservation = self._pending.pop(request_id)
+        del self._pending[reservation_id]
+        publish = request is not None and not reservation.cancelled
         plan, blocks = reservation.plan, reservation.blocks
         try:
-            if request is not None:
+            if request is not None and publish:
                 for group, block in zip(plan.groups, blocks, strict=True):
                     self.pool.cache_partial_block(
                         request, block, plan.position, group.group_id, group.block_size
@@ -109,6 +120,7 @@ class GDNPrefillCheckpointBlocks:
             raise
         finally:
             self.pool.free_blocks(blocks)
+        return publish
 
 
 def checkpoint_pages(manager) -> GDNPrefillCheckpointBlocks:
