@@ -37,7 +37,9 @@ import functools
 import inspect
 import logging
 import os
+from contextvars import ContextVar
 
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched import scheduler as upstream_scheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import MambaSpec, get_mamba_prefill_checkpoint_position
@@ -75,6 +77,28 @@ _EXPECTED_PARAMETERS = (
 
 _original_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
 _original_schedule = Scheduler.schedule
+_cow_group_records: ContextVar[list[tuple[int, int, int]] | None] = ContextVar("ascend_cow_group_records", default=None)
+_original_take_copies = KVCacheManager.take_kv_cache_block_copies
+
+
+@functools.wraps(_original_take_copies)
+def _take_copies_with_groups(self):
+    records = _cow_group_records.get()
+    if records is None:
+        return _original_take_copies(self)
+    pending = [
+        (manager.kv_cache_group_id, src.block_id, dst.block_id)
+        for manager in self.coordinator.single_type_managers
+        for src, dst in manager._pending_cow_copies
+    ]
+    copies, retained = _original_take_copies(self)
+    if [(src, dst) for _, src, dst in pending] == list(copies):
+        records.extend(pending)
+    return copies, retained
+
+
+KVCacheManager.take_kv_cache_block_copies = _take_copies_with_groups
+
 _original_update = Scheduler.update_from_output
 _original_checkpoint_valid = getattr(upstream_scheduler, "is_mamba_prefill_checkpoint_valid", None)
 logger = logging.getLogger(__name__)
@@ -151,8 +175,12 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
         return _original_schedule(self, *args, **kwargs)
     step = GDNPrefillCheckpointStep()
     token = gdn_checkpoint_step.set(step)
+    cow_records: list[tuple[int, int, int]] = []
+    cow_token = _cow_group_records.set(cow_records)
     try:
         output = _original_schedule(self, *args, **kwargs)
+        if cow_records and [(src, dst) for _, src, dst in cow_records] == list(output.kv_cache_block_copies or ()):
+            output.ascend_kv_cache_copy_groups = tuple(group for group, _, _ in cow_records)
         targets = tuple(t for t in step.targets if t.request_id in output.num_scheduled_tokens)
         dropped = {t.reservation_id for t in step.targets} - {t.reservation_id for t in targets}
         step.targets[:] = targets
@@ -175,6 +203,7 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
                 pages.finish(reservation_id)
         raise
     finally:
+        _cow_group_records.reset(cow_token)
         gdn_checkpoint_step.reset(token)
 
 
