@@ -151,3 +151,25 @@ def test_stale_completion_after_preemption_does_not_touch_new_reservation():
     assert pages.finish(new.reservation_id, request)
     assert pool.get_cached_block(key, [1])[0].block_id == new.block_id
     assert pool.get_num_free_blocks() == free
+
+
+
+def test_checkpoint_admission_retries_once_after_blocks_are_released():
+    pool = BlockPool(8, enable_caching=True, hash_block_size=128)
+    pages = GDNPrefillCheckpointBlocks(pool)
+    held = pool.get_new_blocks(2)
+    pages.retry_native("request")
+    pool.free_blocks(held[:1])
+    assert not pages.take_native_retry("request")
+    pages.retry_native("request")
+    pool.free_blocks(held[1:])
+    assert pages.take_native_retry("request")
+    assert not pages.take_native_retry("request")
+
+
+def test_checkpoint_admission_cancellation_clears_native_retry():
+    pool = BlockPool(8, enable_caching=True, hash_block_size=128)
+    pages = GDNPrefillCheckpointBlocks(pool)
+    pages.retry_native("request")
+    pages.cancel_request("request")
+    assert not pages.take_native_retry("request")
