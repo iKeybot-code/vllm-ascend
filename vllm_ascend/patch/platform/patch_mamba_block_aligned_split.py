@@ -151,8 +151,22 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
         return _original_schedule(self, *args, **kwargs)
     step = GDNPrefillCheckpointStep()
     token = gdn_checkpoint_step.set(step)
+    # Give a CoW admission one pure decode step before admitting more prefills.
+    # At most one step is deferred, even if the waiting queue stays full.
+    defer_admission = (
+        getattr(self, "_ascend_follow_cow_admission", False)
+        and len(self.running) >= 16
+        and bool(self.waiting)
+        and all(request.num_computed_tokens >= request.num_prompt_tokens for request in self.running)
+    )
+    previous_limit = self.max_num_active_reqs
     try:
+        if defer_admission:
+            self.max_num_active_reqs = min(previous_limit, len(self.running))
         output = _original_schedule(self, *args, **kwargs)
+        self._ascend_follow_cow_admission = (
+            bool(output.scheduled_new_reqs and output.kv_cache_block_copies) and not defer_admission
+        )
         targets = tuple(t for t in step.targets if t.request_id in output.num_scheduled_tokens)
         dropped = {t.reservation_id for t in step.targets} - {t.reservation_id for t in targets}
         step.targets[:] = targets
@@ -175,6 +189,7 @@ def _schedule_with_checkpoint_pages(self: Scheduler, *args, **kwargs):
                 pages.finish(reservation_id)
         raise
     finally:
+        self.max_num_active_reqs = previous_limit
         gdn_checkpoint_step.reset(token)
 
 
