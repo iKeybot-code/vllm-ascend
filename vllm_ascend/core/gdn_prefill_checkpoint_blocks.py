@@ -58,15 +58,21 @@ class GDNPrefillCheckpointBlocks:
         self.pool = pool
         self._pending: dict[int, _Reservation] = {}
         self._next_reservation_id = 0
-        self._native_retries: set[str] = set()
+        # A count records the failed admission. None marks a recovered retry
+        # already attempted, after which the native path must get a turn.
+        self._native_retries: dict[str, int | None] = {}
 
     def retry_native(self, request_id: str) -> None:
-        self._native_retries.add(request_id)
+        self._native_retries.setdefault(request_id, self.pool.get_num_free_blocks())
 
     def take_native_retry(self, request_id: str) -> bool:
         if request_id not in self._native_retries:
             return False
-        self._native_retries.remove(request_id)
+        failed_free = self._native_retries[request_id]
+        if failed_free is not None and self.pool.get_num_free_blocks() > failed_free:
+            self._native_retries[request_id] = None
+            return False
+        del self._native_retries[request_id]
         return True
 
     def reserve(self, plan: GDNPrefillCheckpointPlan) -> tuple[GDNPrefillCheckpointTarget, ...]:
@@ -82,6 +88,7 @@ class GDNPrefillCheckpointBlocks:
         if plan.num_pages > self.pool.get_num_free_blocks():
             return ()
         blocks = tuple(self.pool.get_new_blocks(plan.num_pages))
+        self._native_retries.pop(plan.request_id, None)
         reservation_id = self._next_reservation_id
         self._next_reservation_id += 1
         self._pending[reservation_id] = _Reservation(plan, blocks)
@@ -93,7 +100,7 @@ class GDNPrefillCheckpointBlocks:
         )
 
     def cancel_request(self, request_id: str) -> None:
-        self._native_retries.discard(request_id)
+        self._native_retries.pop(request_id, None)
         for reservation in self._pending.values():
             if reservation.plan.request_id == request_id:
                 reservation.cancelled = True
