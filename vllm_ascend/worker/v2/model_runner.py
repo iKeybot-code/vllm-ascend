@@ -136,7 +136,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.utils import disable_compilation
+from vllm_ascend.worker.utils import disable_compilation, prepare_kv_cache_copy_pages
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     _get_layer_kv_cache_specs,
@@ -1003,6 +1003,56 @@ class NPUModelRunner(GPUModelRunner):
                 "batch, a request-arrival step misclassified as prefill, or a full prefill "
                 "scheduled locally — a request sent directly to the decode node)."
             )
+
+    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        copies = scheduler_output.kv_cache_block_copies
+        group_ids = getattr(scheduler_output, "ascend_kv_cache_copy_groups", ())
+        if not copies or len(group_ids) != len(copies) or self.replayssm_block_copy_tensors:
+            return super().update_requests(scheduler_output)
+
+        sources = {copy.src_block_id for copy in copies}
+        destinations = {copy.dst_block_id for copy in copies}
+        if sources & destinations or len(destinations) != len(copies):
+            return super().update_requests(scheduler_output)
+
+        cache_groups = self.kv_cache_config.kv_cache_groups
+        grouped = {}
+        for group_id, copy in zip(group_ids, copies):
+            if not 0 <= group_id < len(cache_groups):
+                return super().update_requests(scheduler_output)
+            grouped.setdefault(group_id, []).append(copy)
+
+        if getattr(self, "_cow_cache_owner", None) is not self.kv_caches_by_layer:
+            self._cow_cache_owner = self.kv_caches_by_layer
+            self._cow_page_views = {}
+        for group_id in grouped:
+            if group_id in self._cow_page_views:
+                continue
+            names = cache_groups[group_id].layer_names
+            if not names or any(name not in self.kv_caches_by_layer for name in names):
+                return super().update_requests(scheduler_output)
+            views = prepare_kv_cache_copy_pages(
+                [self.kv_caches_by_layer[name] for name in names], self.kv_cache_config.num_blocks
+            )
+            # Direct copies require disjoint physical pages.
+            if not views or any(
+                1 + sum((size - 1) * stride for size, stride in zip(view.shape[1:], view.stride()[1:])) > view.stride(0)
+                for view in views
+            ):
+                return super().update_requests(scheduler_output)
+            self._cow_page_views[group_id] = views
+
+        scheduler_output.kv_cache_block_copies = None
+        try:
+            # Keep the upstream request bookkeeping and zeroing order.
+            super().update_requests(scheduler_output)
+        finally:
+            scheduler_output.kv_cache_block_copies = copies
+        # No destination is a source, so there is no need to stage pages.
+        for group_id, group_copies in grouped.items():
+            for pages in self._cow_page_views[group_id]:
+                for copy in group_copies:
+                    pages[copy.dst_block_id].copy_(pages[copy.src_block_id])
 
     def prepare_padding_mask(self, num_tokens: int, num_tokens_after_padding: int) -> torch.Tensor:
         # EPLB and decoder replay also consume validity when MoE padding skipping is off.
