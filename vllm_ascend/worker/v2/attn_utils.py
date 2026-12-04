@@ -58,7 +58,6 @@ from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup, customize_attention_spec, select_common_block_size
 
-from vllm_ascend.core.gdn_prefill_checkpoint_blocks import GDNPrefillCheckpointTarget
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
@@ -75,6 +74,7 @@ from vllm_ascend.attention.utils import (
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
 )
+from vllm_ascend.core.gdn_prefill_checkpoint_blocks import GDNPrefillCheckpointTarget
 from vllm_ascend.core.kv_cache_compat import (
     EncoderOnlyAttentionSpec,
     FullAttentionSpec,
