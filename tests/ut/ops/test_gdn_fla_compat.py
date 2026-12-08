@@ -6,15 +6,21 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, _get_fla_gdn_prefill_op
+from vllm_ascend.attention.gdn import (
+    AscendGatedDeltaNetAttention,
+    _fla_supports_fp32_checkpoint,
+    _get_fla_gdn_prefill_op,
+)
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 
 
 @pytest.fixture(autouse=True)
 def clear_prefill_probe():
+    _fla_supports_fp32_checkpoint.cache_clear()
     _get_fla_gdn_prefill_op.cache_clear()
     yield
+    _fla_supports_fp32_checkpoint.cache_clear()
     _get_fla_gdn_prefill_op.cache_clear()
 
 
@@ -52,3 +58,18 @@ def test_fla_supports_host_only_metadata(fused_available):
         patch.object(AscendGatedDeltaNetAttention, "_probe_fused_chunk", return_value=fused_available),
     ):
         assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill() is True
+
+
+@pytest.mark.parametrize(
+    ("fla_op", "expected"),
+    [
+        pytest.param(None, False, id="missing"),
+        pytest.param(lambda q: None, False, id="legacy"),
+        pytest.param(lambda q, *, checkpoint_offsets=None: None, False, id="partial-interface"),
+        pytest.param(lambda q, *, checkpoint_offsets=None, checkpoint_state=None: None, True, id="complete-interface"),
+        pytest.param(dict, False, id="opaque-interface"),
+    ],
+)
+def test_checkpoint_support_requires_both_keyword_parameters(monkeypatch, fla_op, expected):
+    monkeypatch.setattr("vllm_ascend.attention.gdn._get_fla_gdn_prefill_op", lambda: fla_op)
+    assert _fla_supports_fp32_checkpoint() is expected

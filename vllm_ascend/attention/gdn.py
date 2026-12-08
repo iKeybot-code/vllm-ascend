@@ -75,11 +75,17 @@ def _get_fla_gdn_prefill_op():
         return None
     return chunk_gated_delta_rule_fwd
 
+
 @lru_cache(maxsize=1)
 def _fla_supports_fp32_checkpoint() -> bool:
     fused_fwd = _get_fla_gdn_prefill_op()
-    return fused_fwd is not None and "checkpoint_offsets" in signature(fused_fwd).parameters
-
+    if fused_fwd is None:
+        return False
+    try:
+        parameters = signature(fused_fwd).parameters
+    except (TypeError, ValueError):
+        return False
+    return all(name in parameters for name in ("checkpoint_offsets", "checkpoint_state"))
 
 
 def _get_base_conv1d(layer: nn.Module) -> nn.Module:

@@ -104,6 +104,39 @@ class TestFlaGdnPrefillAdaptor(TestCase):
         self.assertTrue(call["output_final_state"])
         self.assertEqual(call["layout"], "BSND")
         self.assertEqual(call["scale"], 0.125)
+        self.assertNotIn("checkpoint_offsets", call)
+        self.assertNotIn("checkpoint_state", call)
+
+    def test_forwards_zero_state_and_fp32_checkpoint_workspace(self):
+        from vllm_ascend.device.device_op import BaseDeviceAdaptor
+
+        q, k, v, g, beta = make_inputs(tokens=128)
+        offsets = torch.tensor([64], dtype=torch.int32)
+        checkpoint_state = make_state(slots=1, dtype=torch.float32, fill=-1)
+        final_state = torch.zeros_like(checkpoint_state)
+
+        def fused_fwd(q_in, k_in, v_in, g_in, beta_in, **kwargs):
+            self.assertIsNone(kwargs["initial_state"])
+            self.assertIs(kwargs["checkpoint_offsets"], offsets)
+            self.assertIs(kwargs["checkpoint_state"], checkpoint_state)
+            kwargs["checkpoint_state"].fill_(3.0)
+            return torch.zeros_like(v_in), final_state
+
+        _, actual_final = BaseDeviceAdaptor.fla_gdn_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            None,
+            0.125,
+            make_meta(cu_seqlens=(0, 128)),
+            fused_fwd,
+            checkpoint_offsets=offsets,
+            checkpoint_state=checkpoint_state,
+        )
+        self.assertIs(actual_final, final_state)
+        torch.testing.assert_close(checkpoint_state, torch.full_like(checkpoint_state, 3.0))
 
     # ------------------------------------------------------------------ #
     # 2. Layout selection: BNSD when head-first transpose is contiguous. #
