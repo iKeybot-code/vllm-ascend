@@ -1019,10 +1019,13 @@ class BaseDeviceAdaptor:
         v: torch.Tensor,
         g: torch.Tensor,
         beta: torch.Tensor,
-        initial_state: torch.Tensor,
+        initial_state: torch.Tensor | None,
         scale: float,
         prebuilt_meta,
         fused_fwd,
+        *,
+        checkpoint_offsets: torch.Tensor | None = None,
+        checkpoint_state: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A2/A3 Phase6 FLA NPU GDN prefill kernel."""
         # l2norm is done inside the kernel (use_qk_l2norm_in_kernel=True),
@@ -1038,7 +1041,7 @@ class BaseDeviceAdaptor:
         # fused_gdn_gating already emits sigmoid(beta), so beta is forwarded
         # as-is and the kernel must not apply the sigmoid a second time.
         beta = beta.to(v.dtype).contiguous()
-        initial_state = initial_state.contiguous()
+        initial_state = initial_state.contiguous() if initial_state is not None else None
 
         cu_seqlens = prebuilt_meta.cu_seqlens_host
         chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
@@ -1046,7 +1049,8 @@ class BaseDeviceAdaptor:
         initial_state_kern = initial_state
         if keep_meta is not None:
             cu_seqlens = prebuilt_meta.cu_seqlens_kern
-            initial_state_kern = initial_state[keep_meta]
+            if initial_state is not None:
+                initial_state_kern = initial_state[keep_meta]
 
         output, final_state, *_ = fused_fwd(
             q,
@@ -1067,6 +1071,8 @@ class BaseDeviceAdaptor:
             allow_neg_eigval=False,
             disable_recompute=False,
             state_v_first=True,
+            **({"checkpoint_offsets": checkpoint_offsets, "checkpoint_state": checkpoint_state}
+               if checkpoint_offsets is not None else {}),
         )
         if keep_meta is not None:
             full_final_state = initial_state.clone()

@@ -1227,6 +1227,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         prefill_has_initial_state: torch.Tensor | None = None
         checkpoint = None
         active_prefill_rows = None
+        fla_checkpoint_aligned = False
         non_spec_chunked_prefill_metadata: GDNChunkedPrefillMetadata | None = None
         mamba_prefill_checkpoints = getattr(m, "mamba_prefill_checkpoints", None)
         if mamba_prefill_checkpoints and (not num_prefills or not self._ascend_gdn_checkpoints):
@@ -1267,6 +1268,22 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 checkpoint = build_mamba_prefill_checkpoints(
                     self.checkpoint_builder, m, prefill_rows, mamba_prefill_checkpoints
                 )
+                if (
+                    checkpoint is not None
+                    and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL)
+                    and not get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+                ):
+                    lengths = prefill_query_start_loc_cpu.diff().tolist()
+                    offsets = checkpoint.offsets
+                    fla_checkpoint_aligned = (
+                        offsets is not None
+                        and len(offsets) == len(lengths)
+                        and any(offsets)
+                        and all(
+                            length > 0 and (offset == 0 or 0 < offset < length and offset % 64 == 0)
+                            for offset, length in zip(offsets, lengths)
+                        )
+                    )
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
                     self,
@@ -1320,6 +1337,17 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             num_accepted_tokens=num_accepted_tokens,
             checkpoint=checkpoint,
         )
+        # This CPU upper bound avoids a device sync. Equality to the query
+        # length proves that there are no previous tokens for any batch row.
+        seq_lens_bound = m.seq_lens_cpu_upper_bound
+        attn_metadata.fla_zero_initial_state = (
+            num_prefills > 0
+            and num_decodes == 0
+            and num_spec_decodes == 0
+            and seq_lens_bound is not None
+            and torch.equal(seq_lens_bound[: m.num_reqs], m.query_start_loc_cpu.diff()[: m.num_reqs])
+        )
+        attn_metadata.fla_checkpoint_aligned = fla_checkpoint_aligned
         if (
             self.use_full_cuda_graph
             and num_spec_decodes > 0
