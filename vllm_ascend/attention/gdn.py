@@ -1340,6 +1340,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         beta_non_spec,
                         initial_state,
                         fla_gdn_prefill_op,
+                        head_first_qkv=mixed_qkv_non_spec if conv_head_num else None,
                     )
                 else:
                     core_attn_out_non_spec, last_recurrent_state = DeviceOperator.fla_gdn_prefill(

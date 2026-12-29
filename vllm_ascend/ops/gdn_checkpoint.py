@@ -119,7 +119,9 @@ def _write_gdn_checkpoint(layer, checkpoint, raw_qkv, states, cu_seqlens) -> Non
     )
 
 
-def run_fla_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initial_state, fused_fwd):
+def run_fla_checkpoint_prefill(
+    layer, metadata, raw_qkv, q, k, v, g, beta, initial_state, fused_fwd, *, head_first_qkv=None
+):
     """Restart CHUNK32/64 at the cache-dtype state written to the checkpoint page."""
     from vllm_ascend.device.device_op import DeviceOperator
 
@@ -137,7 +139,25 @@ def run_fla_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
         return first, final_state_cache
 
     if plan.pack is not None:
-        q, k, v, g, beta = (x.index_select(1, plan.pack) for x in (q, k, v, g, beta))
+        tokens, nk, dim = q.shape[1:]
+        nv = v.shape[2]
+        if (
+            head_first_qkv is not None
+            and plan.qkv_pack is not None
+            and plan.qkv_heads == (nk, nv)
+            and head_first_qkv.shape == (2 * nk + nv, tokens, dim)
+            and head_first_qkv.is_contiguous()
+        ):
+            packed = head_first_qkv.view(-1, dim).index_select(0, plan.qkv_pack)
+            # narrow returns views, unlike split which can launch Slice on NPU.
+            q, k, v = (
+                packed.narrow(0, offset * tokens, heads * tokens).view(1, tokens, heads, dim)
+                for offset, heads in ((0, nk), (nk, nk), (2 * nk, nv))
+            )
+            del packed
+        else:
+            q, k, v = (x.index_select(1, plan.pack) for x in (q, k, v))
+        g, beta = (x.index_select(1, plan.pack) for x in (g, beta))
     else:
         # Slicing head-first views makes each FLA call materialize its own
         # sequence-major Q/K/V. Pack once so both token ranges are views.
@@ -172,6 +192,8 @@ def run_fla_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
     else:
         tail_state = final_state_cache.index_select(0, rows)
     second, final = prefill(slice(plan.first_tokens, None), tail_state, plan.second)
+    # Release the packed inputs before materializing the combined output.
+    q = k = v = g = beta = None
     if isinstance(rows, slice):
         tail_state.copy_(final)
         final = final_state_cache
@@ -179,12 +201,9 @@ def run_fla_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
         final_state_cache.index_copy_(0, rows, final)
         final = final_state_cache
     del tail_state, final_state_cache
+    output = torch.cat((first, second), dim=1)
     if plan.pack is not None:
-        output = first.new_empty((first.shape[0], plan.pack.numel(), *first.shape[2:]))
-        output.index_copy_(1, plan.pack[: plan.first_tokens], first)
-        output.index_copy_(1, plan.pack[plan.first_tokens :], second)
-    else:
-        output = torch.cat((first, second), dim=1)
+        output = output.index_select(1, plan.unpack)
     return output, final
 
 
