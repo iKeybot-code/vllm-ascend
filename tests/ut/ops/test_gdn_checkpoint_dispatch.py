@@ -358,3 +358,39 @@ def test_packed_final_states_without_full_h(monkeypatch, offsets):
     ]
     assert final.flatten().tolist() == [130, 66, 148]
     assert output.flatten().tolist() == [i + t for i, n in enumerate(lengths, 1) for t in range(1, n + 1)]
+
+
+@pytest.mark.parametrize("extra_decode_tokens", [0, 2])
+def test_packed_head_first_qkv(monkeypatch, extra_decode_tokens):
+    from vllm_ascend.attention import gdn_attn_builder as builder
+    from vllm_ascend.device.device_op import DeviceOperator
+
+    monkeypatch.setattr(builder, "_build_non_spec_chunked_prefill_metadata", lambda *args, **kwargs: None)
+    monkeypatch.setattr(gdn_checkpoint, "_write_gdn_checkpoint", lambda *args: None)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(linear_num_key_heads=4, linear_num_value_heads=8)),
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+    )
+    plan = builder.plan_fla_checkpoints(SimpleNamespace(vllm_config=config), [5, 3, 4], [3, 3, 1], torch.device("cpu"))
+    assert plan.pack[plan.unpack].tolist() == list(range(12))
+    meta = SimpleNamespace(
+        non_spec_prefill_metadata=SimpleNamespace(fla_checkpoint_plan=plan),
+        checkpoint=None,
+        prefill_query_start_loc=None,
+    )
+    source = torch.arange(8 * (12 + extra_decode_tokens) * 4).view(8, -1, 4)
+    inputs = [part.transpose(0, 1).unsqueeze(0) for part in source[:, extra_decode_tokens:].split((2, 2, 4))]
+    gate = torch.arange(48).view(1, 12, 4)
+    seen = []
+
+    def prefill(q, k, v, g, beta, state, *args, **kwargs):
+        seen.append((q, k, v, g, beta))
+        return v, state
+
+    monkeypatch.setattr(DeviceOperator, "fla_gdn_prefill", staticmethod(prefill))
+    output, _ = gdn_checkpoint.run_fla_checkpoint_prefill(
+        None, meta, None, *inputs, gate, -gate, torch.zeros(3, 4), None, head_first_qkv=source
+    )
+    for pair, original in zip(zip(*seen, strict=True), [*inputs, gate, -gate], strict=True):
+        torch.testing.assert_close(torch.cat(pair, dim=1), original.index_select(1, plan.pack))
+    torch.testing.assert_close(output, inputs[2])

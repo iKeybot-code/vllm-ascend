@@ -177,6 +177,9 @@ class GDNFLACheckpointPlan:
     first_tokens: int
     pack: torch.Tensor | None
     tail_rows: torch.Tensor | slice | None
+    unpack: torch.Tensor | None = None
+    qkv_pack: torch.Tensor | None = None
+    qkv_heads: tuple[int, int] | None = None
 
 
 def plan_fla_checkpoints(
@@ -211,11 +214,36 @@ def plan_fla_checkpoints(
 
     # The common single-request case only needs slices. The same holds when
     # only the last row is split. Never read a device scalar in this planner.
-    pack = None
+    pack = unpack = qkv_pack = qkv_heads = None
     tail_rows: torch.Tensor | slice | None = None
     if rows[0] != len(lengths) - 1:
         order = torch.cat([torch.arange(a, b, device="cpu") for a, b in first_ranges + second_ranges])
-        pack = order.to(device, non_blocking=True)
+        config = getattr(builder, "vllm_config", None)
+        hf = getattr(config.model_config, "hf_text_config", None) if config is not None else None
+        nk = getattr(hf, "linear_num_key_heads", None)
+        nv = getattr(hf, "linear_num_value_heads", None)
+        total_heads = 0
+        if nk and nv:
+            tp = config.parallel_config.tensor_parallel_size
+            nk, nv = nk // tp, nv // tp
+            qkv_heads = (nk, nv)
+            total_heads = 2 * nk + nv
+
+        # Transfer all maps together once per batch. Invert the permutation
+        # on the host so every layer can restore token order with one gather.
+        maps = torch.empty((2 + total_heads, start), dtype=torch.long, device="cpu")
+        maps[0] = order
+        maps[1, order] = torch.arange(start, device="cpu")
+        if total_heads:
+            # Gather [H, T, D] directly into three contiguous [T, H_i, D] regions.
+            bases = torch.arange(total_heads, device="cpu") * start
+            for offset, heads in ((0, nk), (nk, nk), (2 * nk, nv)):
+                dest = maps[2 + offset : 2 + offset + heads].view(start, heads)
+                torch.add(order[:, None], bases[offset : offset + heads], out=dest)
+        maps = maps.to(device, non_blocking=True)
+        pack, unpack = maps[0], maps[1]
+        if total_heads:
+            qkv_pack = maps[2:].view(-1)
     if len(rows) != len(lengths):
         # A contiguous run can resume from a view and copy back directly.
         # Skipped rows in the middle still require an explicit row map.
@@ -223,7 +251,9 @@ def plan_fla_checkpoints(
             tail_rows = slice(rows[0], rows[-1] + 1)
         else:
             tail_rows = torch.tensor(rows, dtype=torch.long, device="cpu").to(device, non_blocking=True)
-    return GDNFLACheckpointPlan(chunks(first_cu), chunks(second_cu), first_cu[-1], pack, tail_rows)
+    return GDNFLACheckpointPlan(
+        chunks(first_cu), chunks(second_cu), first_cu[-1], pack, tail_rows, unpack, qkv_pack, qkv_heads
+    )
 
 
 @dataclass
