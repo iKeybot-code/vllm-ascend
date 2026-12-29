@@ -1,0 +1,7 @@
+pr: 14
+entries:
+  - category: performance
+    text: >-
+      Batched GDN prefill with internal checkpoints on Ascend A3 spends less
+      time reordering tokens for two-stage FLA, reducing time to first token
+      when multiple requests split within a batch.
